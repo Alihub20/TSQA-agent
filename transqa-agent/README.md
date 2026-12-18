@@ -28,6 +28,20 @@ and a free LLM API (**Google Gemini** or **Groq**).
    streamlit run ui.py              # or the web demo (Codespaces opens port 8501)
    ```
 
+### Give the agent your own instructions
+
+Instead of the full test, you can type what you want in plain words, like a chat with an LLM.
+The agent remembers the conversation, so follow-up questions work.
+
+```bash
+python -m agent.agent --task "Test only the refund rules"
+python -m agent.agent --chat     # type one instruction after another; 'exit' to quit
+```
+
+Example prompts: "Check currency conversion from USD to KZT", "Send 10 transfers from A2 at
+the same time and check the total money", "Which rules failed so far, and why?".
+In the web page (`streamlit run ui.py`), type them in the chat box, or click **Run full test**.
+
 To test the bug-free version, start the bank with `BANK_MODE=clean uvicorn bank.app:app --port 8000`.
 
 ## Project structure

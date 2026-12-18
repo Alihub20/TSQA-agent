@@ -8,8 +8,10 @@ agent, which revises its test instead of filing a false alarm.
 Works with any OpenAI-compatible API, including the free tiers of
 Google Gemini and Groq. Configure in .env (see .env.example).
 
-Run:  python -m agent.agent                 (full agent)
-      python -m agent.agent --no-reflection (ablation)
+Run:  python -m agent.agent                              (full test of all rules)
+      python -m agent.agent --task "Test only refunds"   (your own prompt)
+      python -m agent.agent --chat                       (type prompts one after another)
+      python -m agent.agent --no-reflection              (ablation)
 """
 import argparse
 import json
@@ -44,7 +46,14 @@ How to work:
    (balances, transactions, totals) or with GET requests.
 5. Only call report_bug when you have concrete evidence. One report per rule is enough.
 6. When all eight rules are tested, call finish with a short summary of what passed and failed.
-Be efficient: you have a limited number of steps."""
+Be efficient: you have a limited number of steps.
+
+If the user gives you a specific instruction instead (for example "test only refunds",
+"check rounding for USD to KZT", or a question about earlier results), do exactly that, using the
+same careful method. Then call finish with a clear answer to the user. For a question you can answer
+from what you already know, just reply in text without tools."""
+
+FULL_TEST_TASK = "Start testing the bank now: test all eight rules."
 
 CRITIC_PROMPT = """You review bug reports from an automated QA agent for a banking API.
 Decide whether the evidence really proves a violation of the stated business rule, or whether the
@@ -69,6 +78,8 @@ class TransQAAgent:
         self.stats = {"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "steps": 0,
                       "rejected_reports": 0}
         self.reports: list[dict] = []
+        self.messages: list[dict] = []  # kept between run() calls, so follow-up prompts have context
+        self._recent_outputs: list[str] = []
         self._last_call = 0.0
 
     # -------------------------------------------------------------- LLM call
@@ -98,16 +109,27 @@ class TransQAAgent:
         return ok, text
 
     # -------------------------------------------------------------- main loop
-    def run(self) -> dict:
+    def run(self, task: str | None = None) -> dict:
+        """Run the agent on one instruction.
+
+        task=None  -> the standard full test of all eight rules (used by the evaluation).
+        task="..." -> your own prompt, e.g. "Test only refunds" or "Why did R6 fail?".
+        Calling run() again continues the same conversation.
+        """
         start = time.time()
-        messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": "Start testing the bank now."}]
-        recent_outputs: list[str] = []
+        custom = bool(task and task.strip())
+        messages = self.messages
+        if not messages:
+            messages.append({"role": "system", "content": SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": task.strip() if custom else FULL_TEST_TASK})
+        recent_outputs = self._recent_outputs
+        reports_before = len(self.reports)
         nudges = 0
         finished = False
+        answer = ""
 
-        for step in range(1, self.max_steps + 1):
-            self.stats["steps"] = step
+        for _ in range(self.max_steps):
+            self.stats["steps"] += 1
             msg = self._chat(messages, tools=TOOL_SCHEMAS)
             entry = {"role": "assistant", "content": msg.content or ""}
             if msg.tool_calls:
@@ -118,9 +140,11 @@ class TransQAAgent:
                 self.on_event("thought", msg.content.strip()[:500])
 
             if not msg.tool_calls:
-                nudges += 1
-                if nudges > 2:
+                if custom or nudges >= 2:  # a plain text reply is the answer to the user's prompt
+                    answer = (msg.content or "").strip()
+                    finished = True
                     break
+                nudges += 1
                 messages.append({"role": "user", "content":
                                  "Continue: test the remaining rules with tools, then call finish."})
                 continue
@@ -136,7 +160,8 @@ class TransQAAgent:
                 if name == "finish":
                     result = "Finished."
                     finished = True
-                    self.on_event("finish", args.get("summary", ""))
+                    answer = args.get("summary", "")
+                    self.on_event("finish", answer)
                 elif name == "report_bug":
                     result = self._handle_report(args, recent_outputs)
                 else:
@@ -146,10 +171,11 @@ class TransQAAgent:
             if finished:
                 break
 
-        self.stats["seconds"] = round(time.time() - start, 1)
+        self.stats["seconds"] = round(self.stats.get("seconds", 0) + time.time() - start, 1)
         self.stats["finished"] = finished
-        return {"reports": self.reports, "stats": self.stats, "reflection": self.reflection,
-                "model": self.model}
+        return {"task": task or FULL_TEST_TASK, "answer": answer, "reports": self.reports,
+                "new_reports": self.reports[reports_before:], "stats": self.stats,
+                "reflection": self.reflection, "model": self.model}
 
     def _handle_report(self, args: dict, recent: list[str]) -> str:
         rule = str(args.get("rule_id", "")).strip().upper()
@@ -173,8 +199,32 @@ def main():
     ap.add_argument("--no-reflection", action="store_true", help="ablation: file reports without review")
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--out", default=None, help="where to save the JSON result")
+    ap.add_argument("--task", default=None, help='your own instruction, e.g. "Test only refunds"')
+    ap.add_argument("--chat", action="store_true", help="interactive: type instructions one after another")
     a = ap.parse_args()
-    result = TransQAAgent(reflection=not a.no_reflection, max_steps=a.max_steps).run()
+    agent = TransQAAgent(reflection=not a.no_reflection, max_steps=a.max_steps)
+
+    if a.chat:
+        print("TransQA chat. Type an instruction (Enter on an empty line = full test of all rules, 'exit' to quit).")
+        result = None
+        while True:
+            try:
+                prompt = input("\nYou> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if prompt.lower() in {"exit", "quit"}:
+                break
+            result = agent.run(prompt or None)
+            print(f"\nAgent> {result['answer'] or '(no answer)'}")
+            for r in result["new_reports"]:
+                print(f"  Bug {r['rule_id']}: {r.get('title', '')}")
+        if result is None:
+            return
+    else:
+        result = agent.run(a.task)
+        if result["answer"]:
+            print(f"\nAgent> {result['answer']}")
+
     out = Path(a.out or f"results/agent_{int(time.time())}.json")
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(result, indent=2))
